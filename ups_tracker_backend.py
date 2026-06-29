@@ -1268,13 +1268,16 @@ async def webhook_handler(request: Request):
     if status_type == "D":
         add_notification({"type": "delivery", "icon": "✅", "title": f"Colis livré — {tn}",
             "body": f"Livré à {where}" + (f" à {actual_time[:2]}:{actual_time[2:4]}" if len(actual_time) >= 4 else ""),
-            "tracking": tn, "priority": "high", "photo": bool(photo_b64), "hasProof": True})
+            "tracking": tn, "priority": "high", "photo": bool(photo_b64), "hasProof": True,
+            "statusType": "D"})
     elif status_type == "X":
         add_notification({"type": "exception", "icon": "⚠️", "title": f"Exception — {tn}",
-            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "high"})
+            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "high",
+            "statusType": "X"})
     else:
         add_notification({"type": "movement", "icon": "📍", "title": f"Mouvement — {tn}",
-            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "normal"})
+            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "normal",
+            "statusType": status_type})
     return {"status": "ok"}
 
 # Delivery proof storage (in-memory, persists while server runs)
@@ -1510,21 +1513,24 @@ async def poll_watchlist():
                             "type": "delivery", "icon": "✅",
                             "title": f"Colis livré — {carrier_label}",
                             "body": f"{tn}\n{new_desc}",
-                            "tracking": tn, "priority": "high"
+                            "tracking": tn, "priority": "high",
+                            "statusType": "D"
                         })
                     elif new_status == "X":
                         add_notification({
                             "type": "exception", "icon": "⚠️",
                             "title": f"Exception — {carrier_label}",
                             "body": f"{tn}\n{new_desc}",
-                            "tracking": tn, "priority": "high"
+                            "tracking": tn, "priority": "high",
+                            "statusType": "X"
                         })
                     else:
                         add_notification({
                             "type": "movement", "icon": "📍",
                             "title": f"Mouvement — {carrier_label}",
                             "body": f"{tn}\n{new_desc}",
-                            "tracking": tn, "priority": "normal"
+                            "tracking": tn, "priority": "normal",
+                            "statusType": new_status
                         })
                     print(f"🔔 Status change: {tn} ({carrier}) {old_status}→{new_status}: {new_desc}")
                 elif new_desc and new_desc != old_desc and old_desc:
