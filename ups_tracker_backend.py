@@ -7,7 +7,7 @@ PostNL: Public Track API (jouw.postnl.nl)
 Push  : SSE + Telegram
 """
 
-import os, json, time, uuid, base64, traceback, re, math, asyncio
+import os, json, time, uuid, base64, traceback, re, math, asyncio, imaplib, email as _email_lib
 from pathlib import Path
 from datetime import datetime, timedelta
 from collections import deque
@@ -33,6 +33,51 @@ WEBHOOK_URL = os.environ.get("TRACK_ALERT_WEBHOOK_URL", "").strip()
 WEBHOOK_CRED = os.environ.get("TRACK_ALERT_WEBHOOK_CREDENTIAL", "").strip()
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+AFTERSHIP_API_KEY = os.environ.get("AFTERSHIP_API_KEY", "").strip()
+GMAIL_USER = os.environ.get("GMAIL_USER", "").strip()
+GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+
+# Aftership slug → carrier  /  Aftership tag → status type
+_AFTERSHIP_SLUG = {
+    "ups": "ups", "ups-mi": "ups", "ups-freight": "ups",
+    "bpost": "bpost", "bpost-international": "bpost",
+    "postnl": "postnl", "postnl-international": "postnl", "postnl-domestic": "postnl",
+    "chronopost": "chronopost", "chronopost-portugal": "chronopost",
+    "dpd": "dpd", "dpd-de": "dpd", "dpd-fr": "dpd", "dpd-uk": "dpd",
+    "dpd-nl": "dpd", "dpd-pl": "dpd", "dpd-portugal": "dpd",
+}
+_AFTERSHIP_TAG = {
+    "Delivered": "D", "InTransit": "I", "OutForDelivery": "I",
+    "AvailableForPickup": "I", "AttemptFail": "X", "Exception": "X",
+    "Expired": "X", "Pending": "M", "InfoReceived": "M",
+}
+
+# Regex patterns for extracting tracking numbers from email text
+_TRACKING_RE = [
+    (re.compile(r'\b(1Z[A-Z0-9]{6}\d{10})\b', re.I), 'ups'),
+    (re.compile(r'\b([A-Z]{2}\d{9}BE)\b', re.I), 'bpost'),
+    (re.compile(r'\b(3[23]\d{12,15})\b'), 'bpost'),
+    (re.compile(r'\b([A-Z]{2}\d{9}FR)\b', re.I), 'chronopost'),
+    (re.compile(r'\b(3S[A-Z0-9]{14,18})\b', re.I), 'postnl'),
+    (re.compile(r'\b(0\d{13})\b'), 'dpd'),
+]
+
+def _email_text(msg):
+    """Extract plain text / HTML content from an email.Message object."""
+    parts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() in ("text/plain", "text/html"):
+                try:
+                    parts.append(part.get_payload(decode=True).decode("utf-8", errors="ignore"))
+                except Exception:
+                    pass
+    else:
+        try:
+            parts.append(msg.get_payload(decode=True).decode("utf-8", errors="ignore"))
+        except Exception:
+            pass
+    return " ".join(parts)
 
 # ══════════════════════════════════════════════════════════════
 # CARRIER DETECTION
@@ -1268,13 +1313,16 @@ async def webhook_handler(request: Request):
     if status_type == "D":
         add_notification({"type": "delivery", "icon": "✅", "title": f"Colis livré — {tn}",
             "body": f"Livré à {where}" + (f" à {actual_time[:2]}:{actual_time[2:4]}" if len(actual_time) >= 4 else ""),
-            "tracking": tn, "priority": "high", "photo": bool(photo_b64), "hasProof": True})
+            "tracking": tn, "priority": "high", "photo": bool(photo_b64), "hasProof": True,
+            "statusType": "D"})
     elif status_type == "X":
         add_notification({"type": "exception", "icon": "⚠️", "title": f"Exception — {tn}",
-            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "high"})
+            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "high",
+            "statusType": "X"})
     else:
         add_notification({"type": "movement", "icon": "📍", "title": f"Mouvement — {tn}",
-            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "normal"})
+            "body": f"{status_desc} · {where}", "tracking": tn, "priority": "normal",
+            "statusType": status_type})
     return {"status": "ok"}
 
 # Delivery proof storage (in-memory, persists while server runs)
@@ -1417,7 +1465,92 @@ def health():
             "laposte_key": bool(LAPOSTE_API_KEY),
             "carriers": ["ups", "bpost", "postnl", "chronopost", "dpd"],
             "active_sse_clients": len(sse_clients), "notifications_count": len(notifications),
-            "watchlist_count": len(server_watchlist), "polling": "30min"}
+            "watchlist_count": len(server_watchlist), "polling": "30min",
+            "aftership": bool(AFTERSHIP_API_KEY), "gmail": bool(GMAIL_USER and GMAIL_APP_PASSWORD)}
+
+
+@app.get("/api/import/aftership")
+def import_aftership():
+    if not AFTERSHIP_API_KEY:
+        raise HTTPException(400, "AFTERSHIP_API_KEY non configuré dans .env")
+    out = []
+    page = 1
+    while True:
+        r = requests.get(
+            "https://api.aftership.com/v4/trackings",
+            headers={"aftership-api-key": AFTERSHIP_API_KEY, "Content-Type": "application/json"},
+            params={"limit": 100, "page": page},
+            timeout=15
+        )
+        if not r.ok:
+            raise HTTPException(r.status_code, f"Aftership API: {r.text[:300]}")
+        data = r.json().get("data", {})
+        trackings = data.get("trackings", [])
+        if not trackings:
+            break
+        for t in trackings:
+            tn = (t.get("tracking_number") or "").strip()
+            if not tn:
+                continue
+            slug = t.get("slug", "")
+            carrier = _AFTERSHIP_SLUG.get(slug) or detect_carrier(tn) or "auto"
+            tag = t.get("tag", "")
+            status_type = _AFTERSHIP_TAG.get(tag, "M")
+            cps = t.get("checkpoints", [])
+            desc = (cps[-1].get("message") or cps[-1].get("tag_description", "")) if cps else ""
+            out.append({
+                "trackingNumber": tn, "carrier": carrier,
+                "statusType": status_type, "description": desc or t.get("title", ""),
+                "source": "aftership"
+            })
+        if len(trackings) < 100:
+            break
+        page += 1
+    return {"count": len(out), "trackings": out}
+
+
+@app.get("/api/import/gmail")
+def import_gmail():
+    if not GMAIL_USER or not GMAIL_APP_PASSWORD:
+        raise HTTPException(400, "GMAIL_USER / GMAIL_APP_PASSWORD non configurés dans .env")
+    found = {}
+    try:
+        mail = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+        mail.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+        mail.select("INBOX", readonly=True)
+        since = (datetime.utcnow() - timedelta(days=120)).strftime("%d-%b-%Y")
+        keywords = ["UPS", "bpost", "PostNL", "Chronopost", "DPD",
+                    "livraison", "colis", "tracking", "suivi", "shipment", "delivery", "package"]
+        seen_ids: set = set()
+        for kw in keywords:
+            try:
+                _, data = mail.search(None, f'(SINCE {since} SUBJECT "{kw}")')
+                ids = [x for x in data[0].split() if x not in seen_ids]
+                seen_ids.update(ids)
+                for mid in ids[-25:]:
+                    try:
+                        _, mdata = mail.fetch(mid, "(RFC822)")
+                        raw = mdata[0][1]
+                        msg = _email_lib.message_from_bytes(raw)
+                        text = _email_text(msg) + " " + (msg.get("Subject") or "")
+                        for pattern, carrier in _TRACKING_RE:
+                            for m in pattern.findall(text):
+                                tn = m if isinstance(m, str) else m[0]
+                                if tn and tn not in found:
+                                    found[tn] = carrier
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        mail.close()
+        mail.logout()
+    except imaplib.IMAP4.error as e:
+        raise HTTPException(401, f"Erreur authentification Gmail: {e}")
+    except Exception as e:
+        raise HTTPException(500, f"Erreur connexion Gmail: {e}")
+    result = [{"trackingNumber": tn, "carrier": c, "statusType": "M", "description": "", "source": "gmail"}
+              for tn, c in found.items()]
+    return {"count": len(result), "trackings": result}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1510,21 +1643,24 @@ async def poll_watchlist():
                             "type": "delivery", "icon": "✅",
                             "title": f"Colis livré — {carrier_label}",
                             "body": f"{tn}\n{new_desc}",
-                            "tracking": tn, "priority": "high"
+                            "tracking": tn, "priority": "high",
+                            "statusType": "D"
                         })
                     elif new_status == "X":
                         add_notification({
                             "type": "exception", "icon": "⚠️",
                             "title": f"Exception — {carrier_label}",
                             "body": f"{tn}\n{new_desc}",
-                            "tracking": tn, "priority": "high"
+                            "tracking": tn, "priority": "high",
+                            "statusType": "X"
                         })
                     else:
                         add_notification({
                             "type": "movement", "icon": "📍",
                             "title": f"Mouvement — {carrier_label}",
                             "body": f"{tn}\n{new_desc}",
-                            "tracking": tn, "priority": "normal"
+                            "tracking": tn, "priority": "normal",
+                            "statusType": new_status
                         })
                     print(f"🔔 Status change: {tn} ({carrier}) {old_status}→{new_status}: {new_desc}")
                 elif new_desc and new_desc != old_desc and old_desc:
